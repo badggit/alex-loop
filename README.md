@@ -4,6 +4,8 @@
 
 A plugin packaging the design-to-implementation skill chain plus the multi-agent verifier that gates it. Installs into both Claude Code and Codex — the skills use the open `SKILL.md` standard, so one skill set drives either harness.
 
+https://github.com/user-attachments/assets/153ab06c-c5e4-409d-aeb0-c0b7e053fda0
+
 ## Install
 
 ### Claude Code
