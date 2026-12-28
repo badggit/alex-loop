@@ -17,6 +17,13 @@ MAX_BLOCKS=5
 MAX_BLOCKS_SAVING=15
 # A checkpoint older than this no longer counts as saved for the next compaction
 CHECKPOINT_MAX_AGE_MIN=30
+# An auto-compaction is "quick" when fewer tool calls than this ran since the
+# previous compaction, or when it comes within this many minutes of it: the
+# restore or the work itself refills the context faster than it gets used
+QUICK_MAX_TOOLS=30
+QUICK_MAX_AGE_MIN=10
+# Quick compactions in a row before the agent is told to stop and ask the user
+QUICK_STOP_STREAK=2
 LOOP_SKILL_NAMES='feature-(design|plan|implement)'
 
 # Deliberately outside ~/.claude: Claude Code treats writes there as
@@ -69,6 +76,15 @@ has_fresh_checkpoint() {
   [ -s "$CHECKPOINT" ] && [ -n "$(find "$CHECKPOINT" -mmin "-$CHECKPOINT_MAX_AGE_MIN" 2>/dev/null)" ]
 }
 
+# Digits-only content of a counter file, 0 when missing or malformed
+counter() {
+  n=$(cat "$1" 2>/dev/null)
+  case "$n" in
+    '' | *[!0-9]*) n=0 ;;
+  esac
+  printf '%s' "$n"
+}
+
 is_pending() {
   [ -f "$DIR/blocks" ] && ! has_fresh_checkpoint
 }
@@ -82,6 +98,46 @@ take_checkpoint() {
     mv -f "$CHECKPOINT" "$RESTORE"
   fi
   return 0
+}
+
+# Runs once per auto-compaction, from whichever of PostCompact and
+# SessionStart comes first: the "auto" marker left by PreCompact is the
+# once-only token. Tracks how many compactions in a row came quickly.
+note_compaction() {
+  [ -f "$DIR/auto" ] || return 0
+  rm -f "$DIR/auto"
+  quick=0
+  if [ -f "$DIR/compacted" ]; then
+    if [ "$(counter "$DIR/tools")" -lt "$QUICK_MAX_TOOLS" ] ||
+      [ -n "$(find "$DIR/compacted" -mmin "-$QUICK_MAX_AGE_MIN" 2>/dev/null)" ]; then
+      quick=1
+    fi
+  fi
+  if [ "$quick" = 1 ]; then
+    printf '%s\n' "$(( $(counter "$DIR/quick") + 1 ))" > "$DIR/quick"
+  else
+    rm -f "$DIR/quick"
+  fi
+  rm -f "$DIR/tools"
+  touch "$DIR/compacted"
+  return 0
+}
+
+# A manual /compact is the user's own decision, so it ends any quick streak
+forget_compactions() {
+  rm -f "$DIR/auto" "$DIR/quick" "$DIR/tools" "$DIR/compacted"
+}
+
+# Extra restore guidance when compactions come in quick succession; empty
+# after a normal one
+quick_text() {
+  streak=$(counter "$DIR/quick")
+  [ "$streak" -gt 0 ] || return 0
+  if [ "$streak" -ge "$QUICK_STOP_STREAK" ]; then
+    printf '%s' " COMPACTION LOOP: this is auto-compaction number $((streak + 1)) in quick succession - the context refills right after every restore. Do not continue the task. Read the checkpoint if there is one, re-read nothing else, then stop and tell the user: what keeps filling the context (the checkpoint's Context load section, the last commands and reads) and the options - split the task, move the heavy steps to subagents, raise the auto-compact window, or start a fresh session from the checkpoint. Continue only after the user answers."
+  else
+    printf '%s' " QUICK COMPACTION: it came soon after the previous one, so the context is refilling too fast. Follow the lean restore in the skill: besides the checkpoint, re-read only what the very next action needs, and run every high-output step (test suites, builds, large file reads, wide searches, the items under the checkpoint's Context load section) in a subagent or with narrowed output."
+  fi
 }
 
 # Repo-level opt-out of the automatic enable by the loop skills
@@ -120,9 +176,13 @@ nudge_text() {
 
 on_pre_compact() {
   is_enabled || return 0
-  [ "$(field trigger)" = auto ] || return 0
+  if [ "$(field trigger)" != auto ]; then
+    forget_compactions
+    return 0
+  fi
   if has_fresh_checkpoint; then
     rm -f "$DIR/blocks" "$DIR/saving"
+    touch "$DIR/auto"
     return 0
   fi
   n=$(cat "$DIR/blocks" 2>/dev/null)
@@ -131,19 +191,28 @@ on_pre_compact() {
   [ -f "$DIR/saving" ] && max=$MAX_BLOCKS_SAVING
   # Safety valve: never hold compaction off indefinitely, the context could
   # hit the hard model limit and fail the request
-  [ "$n" -le "$max" ] || return 0
+  if [ "$n" -gt "$max" ]; then
+    touch "$DIR/auto"
+    return 0
+  fi
   printf '%s\n' "$n" > "$DIR/blocks" || return 0
   emit_block "context-watchdog: checkpoint not saved yet (attempt $n of up to $max)"
+}
+
+on_post_compact() {
+  take_checkpoint
+  note_compaction
 }
 
 on_session_start() {
   [ "$(field source)" = compact ] || return 0
   take_checkpoint
+  note_compaction
   transcript=$(field transcript_path)
   if [ -s "$RESTORE" ]; then
-    echo "context-watchdog: the conversation was just compacted. The checkpoint written before compaction is now at $RESTORE. Before doing anything else, invoke the alex-loop:context-watchdog skill with argument restore and follow it: Read that file in full even if its content already appears attached above (the Read is what lets the watchdog delete it), reconcile it with the summary, then continue the task where it stopped. The watchdog deletes the file once you have read it. Full pre-compaction transcript, to search only if something is still missing: $transcript"
+    echo "context-watchdog: the conversation was just compacted. The checkpoint written before compaction is now at $RESTORE. Before doing anything else, invoke the alex-loop:context-watchdog skill with argument restore and follow it: Read that file in full even if its content already appears attached above (the Read is what lets the watchdog delete it), reconcile it with the summary, then continue the task where it stopped. The watchdog deletes the file once you have read it. Full pre-compaction transcript, to search only if something is still missing: $transcript$(quick_text)"
   elif is_enabled; then
-    echo "context-watchdog: the conversation was compacted without a checkpoint (none was saved in time). If the summary leaves gaps, the full pre-compaction transcript is at $transcript - search it (grep) for the user's exact wording and decisions instead of reading it whole."
+    echo "context-watchdog: the conversation was compacted without a checkpoint (none was saved in time). If the summary leaves gaps, the full pre-compaction transcript is at $transcript - search it (grep) for the user's exact wording and decisions instead of reading it whole.$(quick_text)"
   fi
 }
 
@@ -155,6 +224,11 @@ on_pre_tool_use() {
 
 on_post_tool_use() {
   tool=$(field tool_name)
+  # Work done since the last compaction, measured in tool calls: hook input
+  # carries no context usage
+  if is_enabled; then
+    printf '%s\n' "$(( $(counter "$DIR/tools") + 1 ))" > "$DIR/tools"
+  fi
   if [ "$tool" = Skill ]; then
     skill=$(field skill)
     if printf '%s' "$skill" | grep -qE "^(alex-loop:)?$LOOP_SKILL_NAMES\$"; then
@@ -196,6 +270,7 @@ on_stop() {
 on_session_end() {
   # A checkpoint never consumed by a compaction is stale once the session ends
   rm -f "$CHECKPOINT" "$RESTORE" "$DIR/blocks" "$DIR/saving"
+  forget_compactions
 }
 
 dispatch_hook() {
@@ -211,7 +286,7 @@ dispatch_hook() {
   RESTORE="$DIR/restore.md"
   case "$(field hook_event_name)" in
     PreCompact) on_pre_compact ;;
-    PostCompact) take_checkpoint ;;
+    PostCompact) on_post_compact ;;
     SessionStart) on_session_start ;;
     PreToolUse) on_pre_tool_use ;;
     PostToolUse) on_post_tool_use ;;
@@ -248,6 +323,7 @@ run_cli() {
     off)
       ensure_dir || { echo "context-watchdog: cannot write state under $BASE" >&2; exit 1; }
       rm -f "$DIR/enabled" "$DIR/blocks" "$DIR/saving"
+      forget_compactions
       touch "$DIR/disabled"
       echo "context-watchdog: OFF for session $sid"
       ;;
@@ -256,6 +332,7 @@ run_cli() {
       if [ -s "$CHECKPOINT" ]; then echo "checkpoint: $CHECKPOINT (saved, waiting for compaction)"; else echo "checkpoint: none"; fi
       [ -f "$DIR/blocks" ] && echo "postponed auto-compact attempts: $(cat "$DIR/blocks")"
       [ -f "$RESTORE" ] && echo "restore pending: $RESTORE (read it to finish)"
+      [ -f "$DIR/quick" ] && echo "quick auto-compactions in a row: $(cat "$DIR/quick")"
       ;;
     path)
       ensure_dir || { echo "context-watchdog: cannot write state under $BASE" >&2; exit 1; }

@@ -4,7 +4,7 @@ description: "Session-scoped guard against losing working state to auto-compacti
 argument-hint: "on | off | status | save | restore"
 ---
 
-<!-- Updated: 2026-10-13 -->
+<!-- Updated: 2026-12-29 -->
 
 ## Core principle
 
@@ -15,7 +15,8 @@ How it works (Claude Code; the hooks are no-ops elsewhere):
 1. While the watchdog is on, the first **auto**-compact attempt is blocked by a `PreCompact` hook (the auto-compact threshold itself is Claude Code's own: `/autocompact <tokens>`, the `autoCompactWindow` setting or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`).
 2. Claude Code retries compaction before every model request, and the hook keeps postponing it while hook messages ask the agent to run this skill with `save`. Once a fresh checkpoint file exists (written within the last 30 minutes), the next attempt compacts normally. Safety valve: compaction goes ahead without a checkpoint after 5 postponed attempts if the save has not started, or 15 once it has, so the context never hits the hard model limit.
 3. At compaction the hooks move the checkpoint to a restore file (a stale checkpoint can never let a later compaction through), and right after it a `SessionStart` (`compact`) hook points the agent at that file; the agent runs this skill with `restore`; the hook deletes the file once it has been read. (`PostCompact` only does state bookkeeping - by design it cannot put text in front of the model.)
-4. A manual `/compact` is never blocked. To keep state across it, run `save` first, then `/compact` - the restore step works the same way.
+4. The hooks also watch for compactions that come in quick succession - fewer than 30 tool calls after the previous one, or within 10 minutes of it. That means the restore, or the work right after it, refills the context faster than it is used. After the first quick one the hook message asks for a **lean restore**; after the second in a row it tells the agent to stop and ask the user (see Restore). A compaction after enough work, or a manual `/compact`, ends the streak.
+5. A manual `/compact` is never blocked. To keep state across it, run `save` first, then `/compact` - the restore step works the same way.
 
 Toggle state is per session. `feature-design`, `feature-plan` and `feature-implement` switch it on automatically when they start, unless the user switched it off in this session or the repo carries the `alex-loop context-watchdog: off` directive (whole line, optionally HTML-comment-wrapped, in a repo-root `CLAUDE.md` / `AGENTS.md` / `.local.md` variant).
 
@@ -71,6 +72,10 @@ Saved: <UTC timestamp> | Repo: <root> | Branch: <branch> @ <short sha> | Working
 - Next: ordered concrete steps, the very next action first.
 - Task list mirror: every task with its current status.
 
+## Context load
+- What filled the context since the last compaction: each high-output operation (the command, the file read whole, the wide search) with a rough size, largest first.
+- For each one, how to run it lean next time: in a subagent, a narrower line range, a quiet flag, output to a file plus grep.
+
 ## Workflow state
 - Active skill and its phase / step / gate (alex-loop: design, plan or implement; current wave; pending gate question; autonomous mode; commit policy in effect).
 - Artifacts: design / plan / challenge / report paths and their status headers; run directory; baselines.
@@ -89,12 +94,34 @@ Saved: <UTC timestamp> | Repo: <root> | Branch: <branch> @ <short sha> | Working
 
 ## Resume
 - First action after restore.
-- Files and rules to re-read before acting.
+- Files and rules to re-read before acting: only what the first action needs, at most 5 files, each as `path:line-line` (the whole file only when it is under ~200 lines).
 ```
 
 ## Restore
 
 1. **Read the restore file** named in the hook message - one full Read, no offset or limit, even when Claude Code has already re-attached the checkpoint's content after compaction: the Read is what tells the hook to delete the file. Do not delete it yourself. (No hook message but a checkpoint exists - get its path with `path`, Read it, then run `clear`.)
 2. **Reconcile.** The checkpoint is a snapshot from its `Saved:` time; the compaction summary also covers anything after it. Where they disagree, the later event wins. Check reality: `git status`, current branch and last commits, the artifact files and task list the checkpoint names.
-3. **Re-arm the context.** Re-read the rule files relevant to the work in progress, the active skill's `SKILL.md` if the checkpoint names a workflow step, and the files listed under Resume. Recreate the task list from the mirror if it was lost.
+3. **Re-arm the context - on a budget.** A restore that reads everything back brings the next compaction right behind it. Re-read only:
+   - the rule files the next action falls under, not every rule in the index;
+   - the active skill's `SKILL.md`, once, if the checkpoint names a workflow step;
+   - the files listed under Resume: at most 5, by the line ranges the checkpoint gives. Anything else is read when a later step needs it.
+
+   Recreate the task list from the mirror if it was lost. Run the operations listed under Context load the lean way the checkpoint names.
 4. **Continue.** Tell the user in one line that state was restored from the checkpoint, then carry on with the first action under Resume. Do not ask the user to repeat anything the checkpoint answers.
+
+### Lean restore (hook message says QUICK COMPACTION)
+
+The previous compaction was only a little work ago. Steps 1 and 2 stay; step 3 shrinks further:
+
+- Of the active skill's `SKILL.md`, read only the section for the current step (find it with grep, read that range).
+- Of the Resume files, read only what the very next action touches.
+- From here on, every high-output step goes to a subagent or gets narrowed output: test suites and builds, large file reads, wide searches, and everything under Context load. Keep only conclusions in the main context.
+
+### Compaction loop (hook message says COMPACTION LOOP)
+
+Two quick compactions in a row: carrying on would repeat the cycle. Read the restore file (step 1) and nothing else, then stop and tell the user:
+
+- what keeps filling the context (Context load, the last commands and reads);
+- the options: split the task, move the heavy steps to subagents, raise the auto-compact window, or start a fresh session from the checkpoint.
+
+Continue only after the user answers. This holds in autonomous mode too: it is a stop, not a gate to decide alone.
