@@ -176,6 +176,91 @@ OUT=$(hook "$(ev PreCompact ',"trigger":"auto"')")
 expect_out "stale-by-age checkpoint" "$OUT" '"decision":"block"'
 rm -f "$CP" "$DIR/blocks"
 
+# --- Quick compactions: lean restore first, then stop and ask the user ---
+# One saved auto-compaction; prints what the SessionStart hook says after it
+compact_cycle() {
+  printf '# Context checkpoint\n' > "$CP"
+  hook "$(ev PreCompact ',"trigger":"auto"')" >/dev/null
+  hook "$(ev SessionStart ',"source":"compact"')"
+}
+
+tool_calls() {
+  i=1
+  while [ "$i" -le "$1" ]; do
+    hook "$(ev PostToolUse ',"tool_name":"Bash","tool_input":{"command":"ls"}')" >/dev/null
+    i=$((i + 1))
+  done
+}
+
+expect_not_quick() {
+  case "$2" in
+    *"QUICK COMPACTION"* | *"COMPACTION LOOP"*) fail "$1: unexpected quick-compaction text in '$2'" ;;
+  esac
+}
+
+hook "$(ev PreCompact ',"trigger":"manual"')" >/dev/null
+[ -e "$DIR/quick" ] || [ -e "$DIR/tools" ] || [ -e "$DIR/compacted" ] && fail "manual compaction did not reset the quick-compaction state"
+
+OUT=$(compact_cycle)
+expect_out "first compaction restores" "$OUT" "is now at $DIR/restore.md"
+expect_not_quick "first compaction" "$OUT"
+hook "$(ev PostCompact ',"trigger":"auto"')" >/dev/null
+[ -e "$DIR/quick" ] && fail "one compaction was counted twice (SessionStart then PostCompact)"
+[ -f "$DIR/compacted" ] || fail "compaction time not recorded"
+
+tool_calls 3
+[ "$(cat "$DIR/tools")" = 3 ] || fail "tool calls since compaction not counted"
+hook "$(ev PostToolUse ',"tool_name":"Bash","tool_input":{"command":"ls"},"agent_id":"a1"')" >/dev/null
+[ "$(cat "$DIR/tools")" = 3 ] || fail "a subagent tool call was counted"
+
+OUT=$(compact_cycle)
+expect_out "second compaction right after the first" "$OUT" "QUICK COMPACTION"
+[ "$(cat "$DIR/quick")" = 1 ] || fail "quick streak not 1 after the second compaction"
+[ -e "$DIR/tools" ] && fail "tool counter not reset by compaction"
+
+OUT=$(compact_cycle)
+expect_out "third compaction in a row" "$OUT" "COMPACTION LOOP: this is auto-compaction number 3"
+expect_out "loop message tells the agent to stop" "$OUT" "Do not continue the task"
+expect_out "status shows the streak" "$(CLAUDECODE= sh "$WD" status "$SID")" "quick auto-compactions in a row: 2"
+
+# Without a checkpoint the loop warning is still delivered
+rm -f "$DIR/restore.md"
+i=1
+while [ "$i" -le 6 ]; do
+  hook "$(ev PreCompact ',"trigger":"auto"')" >/dev/null
+  i=$((i + 1))
+done
+[ -f "$DIR/auto" ] || fail "safety-valve compaction not marked as an auto-compaction"
+OUT=$(hook "$(ev SessionStart ',"source":"compact"')")
+expect_out "loop warning without a checkpoint" "$OUT" "compacted without a checkpoint"
+expect_out "loop warning without a checkpoint names the loop" "$OUT" "COMPACTION LOOP"
+
+# Enough work and enough time since the last compaction end the streak
+tool_calls 30
+touch -t 202001010000 "$DIR/compacted"
+OUT=$(compact_cycle)
+expect_not_quick "compaction after real work" "$OUT"
+[ -e "$DIR/quick" ] && fail "quick streak survived a normal compaction"
+
+# Either signal alone is enough: many tool calls in a few minutes, or a few
+# calls over a long time
+tool_calls 30
+OUT=$(compact_cycle)
+expect_out "many tool calls but minutes apart" "$OUT" "QUICK COMPACTION"
+tool_calls 3
+touch -t 202001010000 "$DIR/compacted"
+OUT=$(compact_cycle)
+expect_out "long apart but few tool calls" "$OUT" "COMPACTION LOOP"
+
+# A manual /compact is the user's call and ends the streak
+hook "$(ev PreCompact ',"trigger":"manual"')" >/dev/null
+[ -e "$DIR/quick" ] && fail "manual compaction kept the quick streak"
+printf '# Context checkpoint\n' > "$CP"
+OUT=$(hook "$(ev SessionStart ',"source":"compact"')")
+expect_not_quick "manual compaction" "$OUT"
+CLAUDECODE= sh "$WD" clear "$SID" >/dev/null
+rm -f "$DIR/blocks"
+
 # --- Subagent events are ignored ---
 expect_empty "subagent pre-compact" "$(hook "$(ev PreCompact ',"trigger":"auto","agent_id":"a1","agent_type":"Explore"')")"
 
